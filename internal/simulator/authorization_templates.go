@@ -2,6 +2,8 @@ package simulator
 
 import "html/template"
 
+var paymentMethodRegistrationTemplate = template.Must(template.ParseFS(paymentMethodUI, "web/register.html"))
+
 var paymentWaitTemplate = template.Must(template.New("payment-wait").Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Waiting for payment confirmation</title>

@@ -160,38 +160,47 @@ type persistedState struct {
 	GeneratedCardSequences map[string]int
 }
 
-// SimulatorConfiguration selects the two externally visible QA branches. It
+// SimulatorConfiguration selects the externally visible QA branches. It
 // deliberately contains no gateway infrastructure controls: MyScoutee still
 // exercises its real Stripe/Barion adapters against this development service.
 type SimulatorConfiguration struct {
 	Provider         string `json:"provider"`
 	Requires3DS      bool   `json:"requires3ds"`
+	RequiresHold     bool   `json:"requiresHold"`
 	StripeCredential string `json:"-"`
 	BarionCredential string `json:"-"`
+}
+
+type VerificationHold struct {
+	Amount    int    `json:"amount"`
+	Currency  string `json:"currency"`
+	Simulated bool   `json:"simulated"`
+	Released  bool   `json:"released"`
 }
 
 // PaymentMethodRegistration is the provider-side result of a saved-card
 // setup. Raw card numbers and security codes are deliberately absent: only a
 // simulator token and the display-safe fields may survive the request.
 type PaymentMethodRegistration struct {
-	ID             string `json:"id"`
-	Provider       string `json:"provider"`
-	Status         string `json:"status"`
-	URL            string `json:"url,omitempty"`
-	ProviderToken  string `json:"providerToken,omitempty"`
-	Brand          string `json:"brand,omitempty"`
-	Last4          string `json:"last4,omitempty"`
-	ExpiryMonth    int    `json:"expiryMonth,omitempty"`
-	ExpiryYear     int    `json:"expiryYear,omitempty"`
-	CardholderName string `json:"cardholderName,omitempty"`
-	ExpiresAt      string `json:"expiresAt"`
-	Requires3DS    bool   `json:"-"`
-	Awaiting3DS    bool   `json:"awaiting3ds,omitempty"`
-	ThreeDSExpires int64  `json:"threeDsExpiresAt,omitempty"`
-	UserReference  string `json:"-"`
-	ControlToken   string `json:"-"`
-	CreatedAt      int64  `json:"-"`
-	CallbackURL    string `json:"-"`
+	VerificationHold *VerificationHold `json:"verificationHold,omitempty"`
+	ID               string            `json:"id"`
+	Provider         string            `json:"provider"`
+	Status           string            `json:"status"`
+	URL              string            `json:"url,omitempty"`
+	ProviderToken    string            `json:"providerToken,omitempty"`
+	Brand            string            `json:"brand,omitempty"`
+	Last4            string            `json:"last4,omitempty"`
+	ExpiryMonth      int               `json:"expiryMonth,omitempty"`
+	ExpiryYear       int               `json:"expiryYear,omitempty"`
+	CardholderName   string            `json:"cardholderName,omitempty"`
+	ExpiresAt        string            `json:"expiresAt"`
+	Requires3DS      bool              `json:"-"`
+	Awaiting3DS      bool              `json:"awaiting3ds,omitempty"`
+	ThreeDSExpires   int64             `json:"threeDsExpiresAt,omitempty"`
+	UserReference    string            `json:"-"`
+	ControlToken     string            `json:"-"`
+	CreatedAt        int64             `json:"-"`
+	CallbackURL      string            `json:"-"`
 }
 
 type auditResponse struct {

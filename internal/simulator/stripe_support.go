@@ -37,10 +37,13 @@ func parseLineItems(form url.Values) (int64, string, []CheckoutLineItem, error) 
 		if len(matches) == 0 || len(values) == 0 {
 			continue
 		}
-		index, _ := strconv.Atoi(matches[1])
+		index, err := strconv.Atoi(matches[1])
+		if err != nil {
+			return 0, "", nil, errors.New("invalid line item index")
+		}
 		item := items[index]
 		if item == nil {
-			item = &parsedLineItem{quantity: 1}
+			item = &parsedLineItem{amount: -1, quantity: 1}
 			items[index] = item
 		}
 		switch matches[2] {
@@ -65,12 +68,7 @@ func parseLineItems(form url.Values) (int64, string, []CheckoutLineItem, error) 
 		if !strings.HasPrefix(key, "line_items[") || !strings.HasSuffix(key, "][quantity]") || len(values) == 0 {
 			continue
 		}
-		start := len("line_items[")
-		end := strings.Index(key[start:], "]")
-		if end < 0 {
-			continue
-		}
-		index, err := strconv.Atoi(key[start : start+end])
+		index, err := strconv.Atoi(key[len("line_items[") : len(key)-len("][quantity]")])
 		if err != nil {
 			continue
 		}
@@ -80,7 +78,7 @@ func parseLineItems(form url.Values) (int64, string, []CheckoutLineItem, error) 
 		}
 		item := items[index]
 		if item == nil {
-			item = &parsedLineItem{}
+			item = &parsedLineItem{amount: -1}
 			items[index] = item
 		}
 		item.quantity = quantity
@@ -109,7 +107,8 @@ func parseLineItems(form url.Values) (int64, string, []CheckoutLineItem, error) 
 		} else if currency != item.currency {
 			return 0, "", nil, errors.New("all line items must use the same currency")
 		}
-		if item.quantity <= 0 || item.amount > (1<<63-1)/item.quantity || total > (1<<63-1)-(item.amount*item.quantity) {
+		// Quantity defaults to one and explicit values were checked when parsed.
+		if item.amount > (1<<63-1)/item.quantity || total > (1<<63-1)-(item.amount*item.quantity) {
 			return 0, "", nil, errors.New("line item total is out of range")
 		}
 		itemTotal := item.amount * item.quantity
@@ -153,7 +152,11 @@ func signPayload(secret string, timestamp int64, payload []byte) string {
 
 func validAbsoluteHTTPURL(raw string) bool {
 	parsed, err := url.Parse(raw)
-	return err == nil && parsed.Host != "" && (parsed.Scheme == "http" || parsed.Scheme == "https")
+	return err == nil && absoluteHTTPURL(parsed)
+}
+
+func absoluteHTTPURL(parsed *url.URL) bool {
+	return parsed.Host != "" && (parsed.Scheme == "http" || parsed.Scheme == "https")
 }
 
 func replaceSessionPlaceholder(rawURL string, sessionID string) string {
@@ -239,9 +242,7 @@ func cloneMap(values map[string]string) map[string]string {
 
 func randomHex(bytes int) string {
 	buffer := make([]byte, bytes)
-	if _, err := rand.Read(buffer); err != nil {
-		panic(fmt.Sprintf("secure random source failed: %v", err))
-	}
+	rand.Read(buffer)
 	return hex.EncodeToString(buffer)
 }
 

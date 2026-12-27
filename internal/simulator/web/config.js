@@ -1,6 +1,7 @@
 (() => {
   const endpoint = '/configuration-session';
   const form = document.querySelector('#configuration-form');
+  const requiresHold = document.querySelector('#requires-hold');
   const requires3ds = document.querySelector('#requires-3ds');
   const saveButton = document.querySelector('#save-button');
   const message = document.querySelector('#message');
@@ -11,7 +12,7 @@
   })();
   let currentConfiguration = {
     provider: 'none',
-    requires3ds: false
+    requiresHold: false, requires3ds: false
   };
 
   function showMessage(text, error = false) {
@@ -32,6 +33,8 @@
 
   function syncControls() {
     const provider = selectedProvider();
+    requiresHold.disabled = provider === 'none';
+    if (requiresHold.disabled) requiresHold.checked = false;
     requires3ds.disabled = provider === 'none';
     if (requires3ds.disabled) requires3ds.checked = false;
     const cashOnly = provider === 'none';
@@ -48,11 +51,13 @@
       provider: ['none', 'stripe', 'barion'].includes(configuration.provider)
         ? configuration.provider
         : 'none',
+      requiresHold: configuration.requiresHold === true,
       requires3ds: configuration.requires3ds === true
     };
     const provider = currentConfiguration.provider;
     const input = form.querySelector(`input[name="provider"][value="${provider}"]`);
     if (input) input.checked = true;
+    requiresHold.checked = provider !== 'none' && currentConfiguration.requiresHold;
     requires3ds.checked = provider !== 'none' && currentConfiguration.requires3ds;
     syncControls();
     window.parent.postMessage({
@@ -77,7 +82,7 @@
       apply(await request({
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider, requires3ds: requires3ds.checked })
+        body: JSON.stringify({ provider, requires3ds: requires3ds.checked, requiresHold: requiresHold.checked })
       }));
       showMessage(provider === 'none'
         ? 'Cash-only test configuration saved.'

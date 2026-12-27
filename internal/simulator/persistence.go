@@ -5,8 +5,19 @@ import (
 	"encoding/gob"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+
+	_ "modernc.org/sqlite"
 )
+
+func openSimulatorDatabase(path string) (*sql.DB, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("create simulator database directory: %w", err)
+	}
+	return sql.Open("sqlite", path)
+}
 
 func (s *Server) loadState() error {
 	var payload []byte
@@ -57,6 +68,7 @@ func (s *Server) loadState() error {
 		s.configuration = state.Configuration
 		if s.configuration.Provider == "none" {
 			s.configuration.Requires3DS = false
+			s.configuration.RequiresHold = false
 		} else {
 			configurationMigrated = s.ensureProviderConnectionLocked(s.configuration.Provider)
 		}

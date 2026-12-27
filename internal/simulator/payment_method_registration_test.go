@@ -35,7 +35,7 @@ func TestPaymentMethodRegistration3DSWaitsForAdminApproval(t *testing.T) {
 
 	server.mu.Lock()
 	server.configuration = SimulatorConfiguration{
-		Provider: "stripe", Requires3DS: true, StripeCredential: "sk_test_generated",
+		Provider: "stripe", Requires3DS: true, RequiresHold: true, StripeCredential: "sk_test_generated",
 	}
 	server.mu.Unlock()
 
@@ -51,6 +51,9 @@ func TestPaymentMethodRegistration3DSWaitsForAdminApproval(t *testing.T) {
 	}
 	var created PaymentMethodRegistration
 	decodeJSON(t, createResponse.Body.Bytes(), &created)
+	if h := created.VerificationHold; h == nil || !h.Simulated || h.Amount != 1 || h.Currency != "EUR" || h.Released {
+		t.Fatalf("missing advance notice %+v", h)
+	}
 	registrationURL, err := url.Parse(created.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -119,6 +122,9 @@ func TestPaymentMethodRegistration3DSWaitsForAdminApproval(t *testing.T) {
 	server.mu.RLock()
 	approved := clonePaymentMethodRegistration(server.registrations["pmreg-3ds"], true)
 	server.mu.RUnlock()
+	if h := approved.VerificationHold; h == nil || !h.Released {
+		t.Fatal("hold not released on approval")
+	}
 	if approved.Status != "completed" || approved.Awaiting3DS || approved.ProviderToken == "" {
 		t.Fatalf("approved registration is not complete: %+v", approved)
 	}

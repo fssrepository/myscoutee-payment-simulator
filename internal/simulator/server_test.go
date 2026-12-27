@@ -379,8 +379,19 @@ func TestMissingIdempotencyAndLiveKeyAreRejected(t *testing.T) {
 	live.Header.Set("Authorization", "Bearer sk_live_real_keys_are_never_valid")
 	liveResponse := httptest.NewRecorder()
 	server.ServeHTTP(liveResponse, live)
-	if liveResponse.Code < 400 {
-		t.Fatalf("live key returned %d", liveResponse.Code)
+	if liveResponse.Code != http.StatusUnauthorized {
+		t.Fatalf("unrecognized key returned %d", liveResponse.Code)
+	}
+	// A bad imported configuration must never turn a live-looking key into an accepted test key.
+	server.configuration.StripeCredential = "sk_live_invalid_fixture"
+	for path, status := range map[string]int{checkoutPath: http.StatusForbidden, intentPath: http.StatusUnauthorized} {
+		r := authenticatedFormRequest("POST", path, validSessionForm("100"), "test-only")
+		r.Header.Set("Authorization", "Bearer "+server.configuration.StripeCredential)
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, r)
+		if w.Code != status || len(server.sessions)+len(server.intents) != 0 {
+			t.Errorf("%s returned %d", path, w.Code)
+		}
 	}
 }
 
@@ -391,7 +402,13 @@ func TestAuditRequiresTokenAndDoesNotExposeSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer server.Close()
-	_ = createTestSession(t, server, "checkout-audit", "333")
+	session := createTestSession(t, server, "checkout-audit", "333")
+	authorizeSession(t, server, session)
+	stripePost(t, server, intentPath+"/"+session.PaymentIntent+"/capture", "capture-audit", nil, 200)
+	var refund StripeRefund
+	decodeJSON(t, stripePost(t, server, "/v1/refunds", "refund-audit", url.Values{"payment_intent": {session.PaymentIntent}}, 200), &refund)
+	barion := capturedFixture(server)
+	barion.ControlToken = "private-barion-token"
 
 	unauthorized := httptest.NewRecorder()
 	server.ServeHTTP(unauthorized, httptest.NewRequest(http.MethodGet, "/test/audit", nil))
@@ -406,8 +423,18 @@ func TestAuditRequiresTokenAndDoesNotExposeSecrets(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("audit returned %d", response.Code)
 	}
+	var report auditResponse
+	decodeJSON(t, response.Body.Bytes(), &report)
+	if len(report.Refunds) != 1 || report.Refunds[0].ID != refund.ID || len(report.BarionPayments) != 1 || report.BarionPayments[0].PaymentID != barion.PaymentID || len(report.Events) == 0 || len(report.Events) != len(server.eventOrder) {
+		t.Fatal("audit missed a payment, refund or event")
+	}
+	for i, event := range report.Events {
+		if event.ID != server.eventOrder[i] || event.ObjectID == "" {
+			t.Fatal("event order or object reference lost", event)
+		}
+	}
 	body := response.Body.String()
-	for _, secret := range []string{config.APIKey, config.WebhookSecret, config.AuditToken, "control_token"} {
+	for _, secret := range []string{session.ControlToken, barion.ControlToken, config.APIKey, config.WebhookSecret, config.AuditToken, "control_token"} {
 		if strings.Contains(body, secret) {
 			t.Fatalf("audit leaked secret marker %q: %s", secret, body)
 		}

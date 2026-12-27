@@ -328,3 +328,45 @@ func barionRefundRequestForTest(
 	server.ServeHTTP(response, request)
 	return response
 }
+
+func TestBarionOneClickRequiresRegisteredRecurrenceID(t *testing.T) {
+	server, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	server.mu.Lock()
+	server.configuration.Requires3DS = true
+	server.registrations["registration"] = &PaymentMethodRegistration{
+		ID: "registration", Provider: "barion", Status: "completed", ProviderToken: "saved",
+	}
+	server.mu.Unlock()
+	for _, tc := range []struct {
+		name, recurrence, trace string
+		code                    int
+	}{
+		{"trace is not a token", "", "saved", 400},
+		{"unknown token", "other", "saved", 400},
+		{"known token", "saved", "", 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := barionStartRequest{
+				POSKey: defaultBarionPOSKey, PaymentType: "Immediate", PaymentRequestID: "checkout",
+				RedirectURL: "https://shop.example/return", CallbackURL: "https://shop.example/callback",
+				Currency: "EUR", Transactions: []barionStartTransaction{{POSTransactionID: "item", Total: 5}},
+				RecurrenceType: "OneClickPayment", RecurrenceID: tc.recurrence, TraceID: tc.trace,
+			}
+			response := barionJSONRequest(t, server, "/v2/Payment/Start", request)
+			if response.Code != tc.code {
+				t.Fatalf("got %d, want %d", response.Code, tc.code)
+			}
+			if tc.code == 200 {
+				var start barionStartResponse
+				decodeJSON(t, response.Body.Bytes(), &start)
+				if start.Status != "InProgress" || !strings.Contains(start.GatewayURL, "/payment-wait/barion/") {
+					t.Fatalf("expected 3DS challenge, got %s", start.Status)
+				}
+			}
+		})
+	}
+}

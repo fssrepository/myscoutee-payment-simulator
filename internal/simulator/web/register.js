@@ -18,7 +18,6 @@
   const yearSelect = document.querySelector('#expiry-year');
   const securityCodeInput = document.querySelector('#security-code');
 
-  let activeProvider = 'stripe';
   let registrationPoll = null;
   let resultNotification = null;
 
@@ -99,15 +98,6 @@
     }
   }
 
-  function renderProvider(registration) {
-    const provider = registration.provider === 'barion' ? 'barion' : 'stripe';
-    activeProvider = provider;
-    document.body.classList.toggle('provider-barion', provider === 'barion');
-    const providerLogo = document.querySelector('#provider-logo');
-    providerLogo.src = `/simulator-ui/${provider}.svg`;
-    providerLogo.alt = provider === 'barion' ? 'Barion' : 'Stripe';
-  }
-
   async function generateTestCard() {
     generateButton.disabled = true;
     errorBox.classList.add('hidden');
@@ -157,7 +147,6 @@
     yearSelect.value = String(now.getFullYear() + 3);
     try {
       const registration = await request(endpoint + capabilityQuery);
-      renderProvider(registration);
       if (registration.status !== 'pending') {
         showResult(registration.status);
         return;

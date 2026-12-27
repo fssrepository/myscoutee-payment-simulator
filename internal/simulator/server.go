@@ -1,7 +1,7 @@
 package simulator
 
 import (
-	"database/sql"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,13 +11,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
+
 	"slices"
 	"strconv"
 	"strings"
 	"time"
-
-	_ "modernc.org/sqlite"
 )
 
 const (
@@ -77,7 +75,7 @@ func validateConfig(config Config) error {
 	if err != nil || parsedBaseURL.Host == "" || (parsedBaseURL.Scheme != "http" && parsedBaseURL.Scheme != "https") {
 		return errors.New("PAYMENT_SIMULATOR_PUBLIC_BASE_URL must be an absolute HTTP(S) URL")
 	}
-	if !strings.HasPrefix(config.APIKey, "sk_test_") || strings.HasPrefix(config.APIKey, "sk_live_") {
+	if !strings.HasPrefix(config.APIKey, "sk_test_") {
 		return errors.New("PAYMENT_SIMULATOR_API_KEY must be a test key beginning with sk_test_")
 	}
 	if !strings.HasPrefix(config.WebhookSecret, "whsec_") {
@@ -134,10 +132,7 @@ func New(config Config) (*Server, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 5 * time.Second}
 	}
-	if err := os.MkdirAll(filepath.Dir(config.DatabasePath), 0o700); err != nil {
-		return nil, fmt.Errorf("create simulator database directory: %w", err)
-	}
-	db, err := sql.Open("sqlite", config.DatabasePath)
+	db, err := openSimulatorDatabase(config.DatabasePath)
 	if err != nil {
 		return nil, fmt.Errorf("open simulator database: %w", err)
 	}
@@ -234,6 +229,35 @@ func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "service": "myscoutee-payment-simulator"})
 }
 
+// previousCreationLocked returns a snapshot for a replay and nil for a
+// conflicting request. Callers hold the read or write lock until it is copied.
+func (s *Server) previousCreationLocked(key, hash string, asIntent bool) (any, bool) {
+	record, found := s.idempotency[key]
+	if key == "" || !found {
+		return nil, false
+	}
+	session := s.sessions[record.SessionID]
+	if record.RequestHash != hash || session == nil {
+		return nil, true
+	}
+	if asIntent {
+		intent := s.intents[session.PaymentIntent]
+		if intent == nil {
+			return nil, true
+		}
+		return clonePaymentIntent(intent), true
+	}
+	return cloneSession(session), true
+}
+
+func writePreviousCreation(w http.ResponseWriter, previous any) {
+	if previous == nil {
+		writeStripeError(w, http.StatusConflict, "idempotency_error", "The same idempotency key was used with different parameters.")
+		return
+	}
+	writeJSON(w, http.StatusOK, previous)
+}
+
 func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeStripeProvider(r) {
 		writeStripeError(w, http.StatusUnauthorized, "authentication_error", "Invalid test API key.")
@@ -253,22 +277,12 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	requestHash := sha256Hex([]byte(r.Form.Encode()))
-	if idempotencyKey != "" {
-		s.mu.RLock()
-		existing, found := s.idempotency[idempotencyKey]
-		var session *CheckoutSession
-		if found {
-			session = cloneSession(s.sessions[existing.SessionID])
-		}
-		s.mu.RUnlock()
-		if found {
-			if existing.RequestHash != requestHash {
-				writeStripeError(w, http.StatusConflict, "idempotency_error", "The same idempotency key was used with different parameters.")
-				return
-			}
-			writeJSON(w, http.StatusOK, session)
-			return
-		}
+	s.mu.RLock()
+	previous, found := s.previousCreationLocked(idempotencyKey, requestHash, false)
+	s.mu.RUnlock()
+	if found {
+		writePreviousCreation(w, previous)
+		return
 	}
 
 	mode := strings.TrimSpace(r.Form.Get("mode"))
@@ -336,19 +350,11 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	if idempotencyKey != "" {
-		if existing, found := s.idempotency[idempotencyKey]; found {
-			s.mu.Unlock()
-			if existing.RequestHash != requestHash {
-				writeStripeError(w, http.StatusConflict, "idempotency_error", "The same idempotency key was used with different parameters.")
-				return
-			}
-			s.mu.RLock()
-			existingSession := cloneSession(s.sessions[existing.SessionID])
-			s.mu.RUnlock()
-			writeJSON(w, http.StatusOK, existingSession)
-			return
-		}
+	// A competing request may have committed while this one was being prepared.
+	if previous, found := s.previousCreationLocked(idempotencyKey, requestHash, false); found {
+		s.mu.Unlock()
+		writePreviousCreation(w, previous)
+		return
 	}
 	s.sessions[sessionID] = session
 	s.intents[intentID] = intent
@@ -363,8 +369,9 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		writeStripeError(w, http.StatusInternalServerError, "api_error", "Could not persist checkout session.")
 		return
 	}
+	result := cloneSession(session)
 	s.mu.Unlock()
-	writeJSON(w, http.StatusOK, session)
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) createPaymentIntent(w http.ResponseWriter, r *http.Request) {
@@ -382,24 +389,12 @@ func (s *Server) createPaymentIntent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	requestHash := sha256Hex([]byte(r.Form.Encode()))
-	if idempotencyKey != "" {
-		s.mu.RLock()
-		existing, found := s.idempotency[idempotencyKey]
-		var intent *PaymentIntent
-		if found {
-			if session := s.sessions[existing.SessionID]; session != nil {
-				intent = clonePaymentIntent(s.intents[session.PaymentIntent])
-			}
-		}
-		s.mu.RUnlock()
-		if found {
-			if existing.RequestHash != requestHash {
-				writeStripeError(w, http.StatusConflict, "idempotency_error", "The same idempotency key was used with different parameters.")
-				return
-			}
-			writeJSON(w, http.StatusOK, intent)
-			return
-		}
+	s.mu.RLock()
+	previous, found := s.previousCreationLocked(idempotencyKey, requestHash, true)
+	s.mu.RUnlock()
+	if found {
+		writePreviousCreation(w, previous)
+		return
 	}
 	amount, err := strconv.ParseInt(strings.TrimSpace(r.Form.Get("amount")), 10, 64)
 	currency := strings.ToLower(strings.TrimSpace(r.Form.Get("currency")))
@@ -468,6 +463,12 @@ func (s *Server) createPaymentIntent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	// A competing request may have committed while this one was being prepared.
+	if previous, found := s.previousCreationLocked(idempotencyKey, requestHash, true); found {
+		s.mu.Unlock()
+		writePreviousCreation(w, previous)
+		return
+	}
 	s.sessions[sessionID] = session
 	s.intents[intentID] = intent
 	if idempotencyKey != "" {
@@ -556,7 +557,7 @@ func (s *Server) mutatePaymentIntent(w http.ResponseWriter, r *http.Request, ope
 	intentID := r.PathValue("intentID")
 
 	s.mu.Lock()
-	if previous, found := s.idempotency[operationKey]; found {
+	if previous, found := s.idempotency[operationKey]; idempotencyKey != "" && found {
 		intent := clonePaymentIntent(s.intents[previous.SessionID])
 		s.mu.Unlock()
 		if previous.RequestHash != requestHash || previous.SessionID != intentID {
@@ -620,11 +621,15 @@ func (s *Server) mutatePaymentIntent(w http.ResponseWriter, r *http.Request, ope
 		writeStripeError(w, http.StatusBadRequest, "invalid_request_error", "Unsupported payment intent operation.")
 		return
 	}
-	s.idempotency[operationKey] = idempotencyRecord{RequestHash: requestHash, SessionID: intent.ID}
+	if idempotencyKey != "" {
+		s.idempotency[operationKey] = idempotencyRecord{RequestHash: requestHash, SessionID: intent.ID}
+	}
 	event := s.newEventLocked(eventType, intent, idempotencyKey)
 	if err := s.persistLocked(); err != nil {
 		*s.intents[intentID] = previousIntent
-		delete(s.idempotency, operationKey)
+		if idempotencyKey != "" {
+			delete(s.idempotency, operationKey)
+		}
 		delete(s.events, event.ID)
 		s.eventOrder = s.eventOrder[:len(s.eventOrder)-1]
 		s.mu.Unlock()
@@ -801,6 +806,9 @@ func (s *Server) applyOutcome(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Could not persist checkout outcome.", http.StatusInternalServerError)
 		return
 	}
+	// Webhook processing can trigger the next transition before we respond.
+	resultSession := cloneSession(session)
+	resultIntent := clonePaymentIntent(intent)
 	s.mu.Unlock()
 
 	s.deliver(event)
@@ -813,8 +821,8 @@ func (s *Server) applyOutcome(w http.ResponseWriter, r *http.Request) {
 			eventIDs = append(eventIDs, authorizationEvent.ID)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"session":        cloneSession(session),
-			"payment_intent": clonePaymentIntent(intent),
+			"session":        resultSession,
+			"payment_intent": resultIntent,
 			"event_id":       event.ID,
 			"event_ids":      eventIDs,
 			"redirect":       redirectURL,
@@ -1071,8 +1079,25 @@ func (s *Server) newEventLocked(eventType string, object any, idempotencyKey str
 	return event
 }
 
+// Return the exact bytes being posted so signed deliveries never re-encode the body.
+func newJSONCallback(target string, value any) (*http.Request, []byte, error) {
+	payload, err := json.Marshal(value)
+	if err != nil {
+		return nil, nil, err
+	}
+	req, err := http.NewRequest(http.MethodPost, target, bytes.NewReader(payload))
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-App-Session-Kind", "demo")
+	return req, payload, nil
+}
+
 func (s *Server) deliver(event *WebhookEvent) {
-	payload, err := json.Marshal(event)
+	s.mu.RLock()
+	req, payload, err := newJSONCallback(s.config.WebhookURL, event)
+	s.mu.RUnlock()
 	if err != nil {
 		s.recordDelivery(event.ID, 0, err)
 		return
@@ -1083,14 +1108,7 @@ func (s *Server) deliver(event *WebhookEvent) {
 	}
 	timestamp := s.now().UTC().Unix()
 	signature := signPayload(s.config.WebhookSecret, timestamp, payload)
-	req, err := http.NewRequest(http.MethodPost, s.config.WebhookURL, strings.NewReader(string(payload)))
-	if err != nil {
-		s.recordDelivery(event.ID, 0, err)
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Stripe-Signature", fmt.Sprintf("t=%d,v1=%s", timestamp, signature))
-	req.Header.Set("X-App-Session-Kind", "demo")
 	response, err := s.client.Do(req)
 	if err != nil {
 		s.recordDelivery(event.ID, 0, err)

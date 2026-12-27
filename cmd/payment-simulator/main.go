@@ -14,21 +14,29 @@ import (
 	"github.com/fssrepository/myscoutee-payment-simulator/internal/simulator"
 )
 
+var exitProcess = os.Exit
+
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	err := run(ctx, os.Args[1:], (*http.Server).ListenAndServe)
+	stop()
+	if err != nil {
+		log.Print(err)
+		exitProcess(1)
+	}
+}
+
+func run(ctx context.Context, args []string, listen func(*http.Server) error) error {
 	config, err := simulator.ConfigFromEnvironment()
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
-	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
-		if err := simulator.CheckHealth(config.ListenAddress); err != nil {
-			log.Fatal(err)
-		}
-		return
+	if len(args) > 0 && args[0] == "healthcheck" {
+		return simulator.CheckHealth(config.ListenAddress)
 	}
-
 	handler, err := simulator.New(config)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	defer handler.Close()
 	server := &http.Server{
@@ -40,21 +48,25 @@ func main() {
 		IdleTimeout:       30 * time.Second,
 	}
 
-	shutdown := make(chan os.Signal, 1)
-	signal.Notify(shutdown, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-shutdown
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// ListenAndServe returns as soon as shutdown starts. Wait for in-flight
+	// handlers to drain before closing their SQLite store.
+	drained := make(chan error, 1)
+	stop := context.AfterFunc(ctx, func() {
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := server.Shutdown(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			log.Printf("shutdown: %v", err)
-		}
-	}()
-
+		drained <- server.Shutdown(shutdown)
+	})
 	log.Printf("MyScoutee payment simulator listening on %s (test-only, live keys rejected)", config.ListenAddress)
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal(err)
+	err = listen(server)
+	if !stop() {
+		if shutdownErr := <-drained; shutdownErr != nil {
+			return shutdownErr
+		}
 	}
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
 }
 
 func init() {

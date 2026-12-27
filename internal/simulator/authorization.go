@@ -321,8 +321,11 @@ func stripeAuthorizationTimedOut(intent *PaymentIntent, now time.Time) bool {
 }
 
 func barionAuthorizationTimedOut(payment *BarionPayment, now time.Time) bool {
+	if payment == nil {
+		return false
+	}
 	created, err := time.Parse(time.RFC3339, payment.CreatedAt)
-	return payment != nil && err == nil && payment.Status == "InProgress" &&
+	return err == nil && payment.Status == "InProgress" &&
 		payment.LastOperation == "customer_action_required" && created.Add(paymentAuthorizationTTL).Before(now)
 }
 
@@ -357,6 +360,10 @@ func barionAuthorizationStatus(payment *BarionPayment) string {
 	case "authorized":
 		return "authorized"
 	case "succeeded":
+		// Barion also reports a successful authorization release as Succeeded.
+		if payment.LastOperation == "cancel_authorization" {
+			return "cancelled"
+		}
 		return "captured"
 	case "expired":
 		return "expired"

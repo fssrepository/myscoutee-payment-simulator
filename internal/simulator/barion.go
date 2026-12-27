@@ -41,7 +41,7 @@ func (s *Server) startBarionPayment(w http.ResponseWriter, r *http.Request) {
 	request.Currency = strings.ToUpper(strings.TrimSpace(request.Currency))
 	request.Locale = firstNonBlank(request.Locale, "en-US")
 	request.RecurrenceType = strings.TrimSpace(request.RecurrenceType)
-	request.TraceID = strings.TrimSpace(request.TraceID)
+	request.RecurrenceID = strings.TrimSpace(request.RecurrenceID)
 	if request.PaymentType != "Immediate" && request.PaymentType != "DelayedCapture" {
 		writeBarionError(w, http.StatusBadRequest, "InvalidPaymentType", "PaymentType must be Immediate or DelayedCapture.")
 		return
@@ -54,8 +54,10 @@ func (s *Server) startBarionPayment(w http.ResponseWriter, r *http.Request) {
 		writeBarionError(w, http.StatusBadRequest, "InvalidUrl", "RedirectUrl and CallbackUrl must be absolute HTTP(S) URLs.")
 		return
 	}
+	var delayedCapturePeriod time.Duration
 	if request.PaymentType == "DelayedCapture" {
-		delayedCapturePeriod, err := parseBarionDuration(request.DelayedCapturePeriod, 7*24*time.Hour)
+		var err error
+		delayedCapturePeriod, err = parseBarionDuration(request.DelayedCapturePeriod, defaultCapturePeriod)
 		if err != nil || delayedCapturePeriod < time.Minute || delayedCapturePeriod > 21*24*time.Hour {
 			writeBarionError(w, http.StatusBadRequest, "InvalidDelayedCapturePeriod", "DelayedCapturePeriod must be between one minute and 21 days.")
 			return
@@ -71,11 +73,14 @@ func (s *Server) startBarionPayment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var total float64
+	seen := make(map[string]bool, len(request.Transactions))
 	for _, transaction := range request.Transactions {
-		if strings.TrimSpace(transaction.POSTransactionID) == "" || !validMoney(transaction.Total) {
+		id := strings.TrimSpace(transaction.POSTransactionID)
+		if id == "" || seen[id] || !validMoney(transaction.Total) {
 			writeBarionError(w, http.StatusBadRequest, "InvalidTransaction", "Each transaction requires a unique shop transaction ID and a non-negative finite total.")
 			return
 		}
+		seen[id] = true
 		total += transaction.Total
 	}
 	if !validMoney(total) || total <= 0 {
@@ -87,16 +92,16 @@ func (s *Server) startBarionPayment(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	var savedCard *PaymentMethodRegistration
-	if request.TraceID != "" {
-		if request.RecurrenceType != "OneClickPayment" {
+	if request.RecurrenceID != "" || request.RecurrenceType != "" || request.TraceID != "" || request.InitiateRecurrence {
+		if request.RecurrenceType != "OneClickPayment" || request.RecurrenceID == "" || request.InitiateRecurrence {
 			s.mu.Unlock()
-			writeBarionError(w, http.StatusBadRequest, "InvalidRecurrence", "Saved-card TraceId requires RecurrenceType=OneClickPayment.")
+			writeBarionError(w, http.StatusBadRequest, "InvalidRecurrence", "Use a registered RecurrenceId with RecurrenceType=OneClickPayment.")
 			return
 		}
-		savedCard = s.reusablePaymentMethodLocked("barion", request.TraceID)
+		savedCard = s.reusablePaymentMethodLocked("barion", request.RecurrenceID)
 		if savedCard == nil {
 			s.mu.Unlock()
-			writeBarionError(w, http.StatusBadRequest, "InvalidTraceId", "The saved simulator payment method is unknown.")
+			writeBarionError(w, http.StatusBadRequest, "InvalidRecurrenceId", "The saved simulator payment method is unknown.")
 			return
 		}
 	}
@@ -126,7 +131,7 @@ func (s *Server) startBarionPayment(w http.ResponseWriter, r *http.Request) {
 	}
 	payment := &BarionPayment{
 		PaymentID: paymentID, PaymentRequestID: request.PaymentRequestID,
-		Status: "Prepared", PaymentType: request.PaymentType,
+		Status: "Prepared", PaymentType: request.PaymentType, DelayedCapturePeriod: delayedCapturePeriod,
 		AllowedFundingSources: slices.Clone(request.FundingSources), PaymentMethod: "Unknown",
 		GuestCheckout: request.GuestCheckout, CreatedAt: now.Format(time.RFC3339),
 		ValidUntil: now.Add(paymentWindow).Format(time.RFC3339), Transactions: transactions,
@@ -255,6 +260,8 @@ func (s *Server) refundBarionPayment(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		seenShopIDs[shopID] = true
+		// Multiple refund lines can draw from the same captured transaction.
+		refundedByID[requested.TransactionID] += requested.AmountToRefund
 	}
 	previous := cloneBarionPayment(payment)
 	for _, requested := range request.TransactionsToRefund {
@@ -328,20 +335,24 @@ func (s *Server) captureBarionPayment(w http.ResponseWriter, r *http.Request) {
 	for _, transaction := range request.Transactions {
 		finishByID[transaction.TransactionID] = transaction
 	}
-	if len(finishByID) != len(payment.Transactions) {
+	if len(finishByID) != len(payment.Transactions) || len(request.Transactions) != len(payment.Transactions) {
 		s.mu.Unlock()
 		writeBarionError(w, http.StatusBadRequest, "InvalidTransactions", "All original transactions must be supplied exactly once.")
 		return
 	}
-	previous := cloneBarionPayment(payment)
-	var total float64
-	for index := range payment.Transactions {
-		finish, found := finishByID[payment.Transactions[index].TransactionID]
-		if !found || !validMoney(finish.Total) || finish.Total > payment.Transactions[index].OriginalTotal {
+	// Do not modify the live authorization until every submitted line is valid.
+	for _, transaction := range payment.Transactions {
+		finish, found := finishByID[transaction.TransactionID]
+		if !found || !validMoney(finish.Total) || finish.Total > transaction.OriginalTotal {
 			s.mu.Unlock()
 			writeBarionError(w, http.StatusBadRequest, "InvalidTransaction", "Capture totals must be between zero and each authorized transaction total.")
 			return
 		}
+	}
+	previous := cloneBarionPayment(payment)
+	var total float64
+	for index := range payment.Transactions {
+		finish := finishByID[payment.Transactions[index].TransactionID]
 		payment.Transactions[index].Total = finish.Total
 		payment.Transactions[index].Status = "Succeeded"
 		if strings.TrimSpace(finish.Comment) != "" {

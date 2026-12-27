@@ -25,7 +25,7 @@ func (s *Server) createStripeRefund(w http.ResponseWriter, r *http.Request) {
 	operationKey := "refund:" + idempotencyKey
 
 	s.mu.Lock()
-	if previous, found := s.idempotency[operationKey]; found {
+	if previous, found := s.idempotency[operationKey]; idempotencyKey != "" && found {
 		refund := cloneStripeRefund(s.refunds[previous.SessionID])
 		s.mu.Unlock()
 		if previous.RequestHash != requestHash || refund == nil || refund.PaymentIntent != intentID {
@@ -75,11 +75,15 @@ func (s *Server) createStripeRefund(w http.ResponseWriter, r *http.Request) {
 	}
 	intent.AmountRefunded += amount
 	s.refunds[refund.ID] = refund
-	s.idempotency[operationKey] = idempotencyRecord{RequestHash: requestHash, SessionID: refund.ID}
+	if idempotencyKey != "" {
+		s.idempotency[operationKey] = idempotencyRecord{RequestHash: requestHash, SessionID: refund.ID}
+	}
 	if err := s.persistLocked(); err != nil {
 		*s.intents[intentID] = previousIntent
 		delete(s.refunds, refund.ID)
-		delete(s.idempotency, operationKey)
+		if idempotencyKey != "" {
+			delete(s.idempotency, operationKey)
+		}
 		s.mu.Unlock()
 		writeStripeError(w, http.StatusInternalServerError, "api_error", "Could not persist refund.")
 		return

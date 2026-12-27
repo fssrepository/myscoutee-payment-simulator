@@ -197,3 +197,26 @@ func configurationSessionCookie(t *testing.T, server *Server) *http.Cookie {
 	}
 	return cookies[0]
 }
+
+func TestVerificationHoldIsIndependentOfProviderAndThreeDS(t *testing.T) {
+	server, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	cookie := configurationSessionCookie(t, server)
+	for _, provider := range []string{"barion", "stripe", "none"} {
+		for _, hold := range []string{"true", "false"} {
+			request := httptest.NewRequest(http.MethodPut, "/configuration-session", strings.NewReader(`{"provider":"`+provider+`","requiresHold":`+hold+`,"requires3ds":false}`))
+			request.Header.Set("Content-Type", "application/json")
+			request.AddCookie(cookie)
+			response := httptest.NewRecorder()
+			server.ServeHTTP(response, request)
+			var view simulatorConfigurationView
+			decodeJSON(t, response.Body.Bytes(), &view)
+			if response.Code != 200 || view.RequiresHold != (provider != "none" && hold == "true") || view.Requires3DS {
+				t.Fatalf("%s hold %s: %+v", provider, hold, view)
+			}
+		}
+	}
+}

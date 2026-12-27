@@ -29,8 +29,9 @@ type adminAccessGrant struct {
 }
 
 type updateSimulatorConfigurationRequest struct {
-	Provider    string `json:"provider"`
-	Requires3DS bool   `json:"requires3ds"`
+	Provider     string `json:"provider"`
+	Requires3DS  bool   `json:"requires3ds"`
+	RequiresHold bool   `json:"requiresHold"`
 }
 
 type providerConnectionView struct {
@@ -39,16 +40,18 @@ type providerConnectionView struct {
 }
 
 type simulatorConfigurationView struct {
-	Provider    string                            `json:"provider"`
-	Requires3DS bool                              `json:"requires3ds"`
-	Connections map[string]providerConnectionView `json:"connections"`
+	Provider     string                            `json:"provider"`
+	Requires3DS  bool                              `json:"requires3ds"`
+	RequiresHold bool                              `json:"requiresHold"`
+	Connections  map[string]providerConnectionView `json:"connections"`
 }
 
 type privateSimulatorConfiguration struct {
-	Provider    string `json:"provider"`
-	Requires3DS bool   `json:"requires3ds"`
-	Connected   bool   `json:"connected"`
-	Credential  string `json:"credential,omitempty"`
+	Provider     string `json:"provider"`
+	Requires3DS  bool   `json:"requires3ds"`
+	RequiresHold bool   `json:"requiresHold"`
+	Connected    bool   `json:"connected"`
+	Credential   string `json:"credential,omitempty"`
 }
 
 func (s *Server) configurationPage(w http.ResponseWriter, r *http.Request) {
@@ -101,7 +104,7 @@ func (s *Server) exchangeAdminAccess(w http.ResponseWriter, r *http.Request, tar
 	if found {
 		delete(s.configurationAccessTickets, ticket)
 	}
-	if !found || !ticketExpiry.ExpiresAt.After(now) || (ticketExpiry.AuthorizationOnly && target != "/simulator-ui/authorizations.html") {
+	if !found || (ticketExpiry.AuthorizationOnly && target != "/simulator-ui/authorizations.html") {
 		s.mu.Unlock()
 		http.NotFound(w, r)
 		return
@@ -169,6 +172,7 @@ func (s *Server) updateSessionConfiguration(w http.ResponseWriter, r *http.Reque
 	}
 	s.configuration.Provider = request.Provider
 	s.configuration.Requires3DS = request.Provider != "none" && request.Requires3DS
+	s.configuration.RequiresHold = request.Provider != "none" && request.RequiresHold
 	if err := s.persistLocked(); err != nil {
 		s.configuration = previous
 		s.mu.Unlock()
@@ -213,6 +217,8 @@ func (s *Server) ensureProviderConnectionLocked(provider string) bool {
 		s.configuration.StripeCredential = "sk_test_" + randomHex(24)
 	} else if provider == "barion" {
 		s.configuration.BarionCredential = randomGUID()
+	} else {
+		return false
 	}
 	return true
 }
@@ -256,8 +262,9 @@ func (s *Server) writeConfigurationView(w http.ResponseWriter) {
 
 func (s *Server) configurationViewLocked() simulatorConfigurationView {
 	return simulatorConfigurationView{
-		Provider:    s.configuration.Provider,
-		Requires3DS: s.configuration.Requires3DS,
+		Provider:     s.configuration.Provider,
+		Requires3DS:  s.configuration.Requires3DS,
+		RequiresHold: s.configuration.RequiresHold,
 		Connections: map[string]providerConnectionView{
 			"stripe": connectionView(s.configuration.StripeCredential),
 			"barion": connectionView(s.configuration.BarionCredential),
@@ -269,10 +276,11 @@ func (s *Server) privateConfigurationLocked() privateSimulatorConfiguration {
 	provider := strings.ToLower(strings.TrimSpace(s.configuration.Provider))
 	credential := s.providerCredentialLocked(provider)
 	return privateSimulatorConfiguration{
-		Provider:    provider,
-		Requires3DS: provider != "none" && s.configuration.Requires3DS,
-		Connected:   provider == "none" || credential != "",
-		Credential:  credential,
+		Provider:     provider,
+		Requires3DS:  provider != "none" && s.configuration.Requires3DS,
+		RequiresHold: provider != "none" && s.configuration.RequiresHold,
+		Connected:    provider == "none" || credential != "",
+		Credential:   credential,
 	}
 }
 

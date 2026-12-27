@@ -7,16 +7,24 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
+
+const defaultCapturePeriod = 7 * 24 * time.Hour
 
 func authorizeBarionPayment(payment *BarionPayment, now time.Time) {
 	payment.Status = "Authorized"
 	payment.FundingSource = "BankCard"
 	payment.PaymentMethod = "BankCard"
-	payment.DelayedCaptureUntil = now.Add(7 * 24 * time.Hour).Format(time.RFC3339)
+	period := payment.DelayedCapturePeriod
+	if period == 0 { // Existing simulator databases predate per-payment capture periods.
+		period = defaultCapturePeriod
+	}
+	payment.DelayedCaptureUntil = now.Add(period).Format(time.RFC3339)
 	payment.LastOperation = "authorize"
 	for index := range payment.Transactions {
 		payment.Transactions[index].Status = "Authorized"
@@ -143,30 +151,25 @@ func writeBarionError(w http.ResponseWriter, status int, code string, descriptio
 	})
 }
 
+var barionDuration = regexp.MustCompile(`^([0-9]+)\.([0-9]{1,2}):([0-9]{1,2}):([0-9]{1,2})$`)
+
 func parseBarionDuration(raw string, fallback time.Duration) (time.Duration, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return fallback, nil
 	}
-	parts := strings.Split(raw, ".")
-	if len(parts) != 2 {
+	parts := barionDuration.FindStringSubmatch(raw)
+	if parts == nil {
 		return 0, fmt.Errorf("invalid Barion duration")
 	}
-	days, err := time.ParseDuration(parts[0] + "h")
-	if err != nil {
-		return 0, err
-	}
-	days *= 24
-	clock, err := time.ParseDuration(strings.Replace(parts[1], ":", "h", 1))
-	if err == nil {
-		return days + clock, nil
-	}
-	var hours, minutes, seconds int
-	if _, scanErr := fmt.Sscanf(parts[1], "%d:%d:%d", &hours, &minutes, &seconds); scanErr != nil ||
-		hours < 0 || hours > 23 || minutes < 0 || minutes > 59 || seconds < 0 || seconds > 59 {
+	days, err := strconv.ParseUint(parts[1], 10, 32)
+	h, _ := strconv.Atoi(parts[2])
+	m, _ := strconv.Atoi(parts[3])
+	sec, _ := strconv.Atoi(parts[4])
+	if err != nil || h > 23 || m > 59 || sec > 59 {
 		return 0, fmt.Errorf("invalid Barion duration")
 	}
-	return days + time.Duration(hours)*time.Hour + time.Duration(minutes)*time.Minute + time.Duration(seconds)*time.Second, nil
+	return time.ParseDuration(fmt.Sprintf("%dh%dm%ds", days*24+uint64(h), m, sec))
 }
 
 func validMoney(value float64) bool {

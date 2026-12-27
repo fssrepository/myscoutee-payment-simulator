@@ -1,10 +1,14 @@
 package simulator
 
-import "regexp"
+import (
+	"regexp"
+	"time"
+)
 
 var guidPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 type BarionPayment struct {
+	DelayedCapturePeriod  time.Duration              `json:"-"`
 	PaymentID             string                     `json:"PaymentId"`
 	PaymentRequestID      string                     `json:"PaymentRequestId"`
 	Status                string                     `json:"Status"`
@@ -94,6 +98,8 @@ type barionStartRequest struct {
 	DelayedCapturePeriod string                   `json:"DelayedCapturePeriod"`
 	PaymentWindow        string                   `json:"PaymentWindow"`
 	RecurrenceType       string                   `json:"RecurrenceType"`
+	RecurrenceID         string                   `json:"RecurrenceId,omitempty"`
+	InitiateRecurrence   bool                     `json:"InitiateRecurrence,omitempty"`
 	TraceID              string                   `json:"TraceId"`
 }
 

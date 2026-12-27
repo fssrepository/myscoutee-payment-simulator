@@ -1,0 +1,6 @@
+{
+  "id": "payment-simulator",
+  "modules": {
+    "runtime": "."
+  }
+}

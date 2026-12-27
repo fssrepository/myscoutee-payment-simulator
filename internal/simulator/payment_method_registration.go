@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -335,6 +336,9 @@ func (s *Server) createPaymentMethodRegistration(w http.ResponseWriter, r *http.
 		CreatedAt:     s.now().UTC().Unix(),
 		CallbackURL:   request.CallbackURL,
 	}
+	if s.configuration.RequiresHold {
+		registration.VerificationHold = &VerificationHold{Amount: 1, Currency: "EUR", Simulated: true}
+	}
 	registration.URL = strings.TrimRight(s.config.PublicBaseURL, "/") + "/register/" +
 		url.PathEscape(registration.ID) + "?token=" + url.QueryEscape(controlToken)
 	s.registrations[registration.ID] = registration
@@ -354,54 +358,46 @@ func (s *Server) retrievePaymentMethodRegistration(w http.ResponseWriter, r *htt
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Invalid test API key."})
 		return
 	}
-	s.mu.Lock()
-	registration := s.registrations[r.PathValue("registrationID")]
-	changed := s.expirePaymentMethodRegistrationLocked(registration)
-	if changed {
-		_ = s.persistLocked()
+	result, err := s.registrationSnapshot(r, true)
+	if err != nil {
+		registrationExpiryFailure(w)
+		return
 	}
-	result := clonePaymentMethodRegistration(registration, true)
-	s.mu.Unlock()
 	if result == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Registration not found."})
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
-	if changed {
-		go s.deliverPaymentMethodRegistrationCallback(result.ID, result.Status)
-	}
 }
 
 func (s *Server) paymentMethodRegistrationPage(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	registration := s.registrations[r.PathValue("registrationID")]
-	changed := s.expirePaymentMethodRegistrationLocked(registration)
-	if changed {
-		_ = s.persistLocked()
+	result, err := s.registrationSnapshot(r, false)
+	if err != nil {
+		registrationExpiryFailure(w)
+		return
 	}
-	valid := registration != nil && constantTimeEqual(r.URL.Query().Get("token"), registration.ControlToken)
-	result := clonePaymentMethodRegistration(registration, false)
-	s.mu.Unlock()
-	if !valid {
+	if result == nil {
 		http.Error(w, "Card registration not found.", http.StatusNotFound)
 		return
 	}
-	if changed {
-		go s.deliverPaymentMethodRegistrationCallback(result.ID, result.Status)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	view := map[string]string{"ProviderSlug": result.Provider, "Provider": result.Provider}
+	if err := paymentMethodRegistrationTemplate.Execute(w, view); err != nil {
+		http.Error(w, "Could not render card registration.", http.StatusInternalServerError)
 	}
-	http.ServeFileFS(w, r, paymentMethodUI, "web/register.html")
 }
 
 func (s *Server) publicPaymentMethodRegistration(w http.ResponseWriter, r *http.Request) {
-	registration, changed := s.publicRegistration(r)
+	registration, err := s.registrationSnapshot(r, false)
+	if err != nil {
+		registrationExpiryFailure(w)
+		return
+	}
 	if registration == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Registration not found."})
 		return
 	}
 	writeJSON(w, http.StatusOK, registration)
-	if changed {
-		go s.deliverPaymentMethodRegistrationCallback(registration.ID, registration.Status)
-	}
 }
 
 func (s *Server) generatePaymentMethodTestCard(w http.ResponseWriter, r *http.Request) {
@@ -413,12 +409,13 @@ func (s *Server) generatePaymentMethodTestCard(w http.ResponseWriter, r *http.Re
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Registration not found."})
 		return
 	}
-	if s.expirePaymentMethodRegistrationLocked(registration) {
-		if err := s.persistLocked(); err != nil {
-			s.mu.Unlock()
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not expire card registration."})
-			return
-		}
+	changed, err := s.expirePaymentMethodRegistrationLocked(registration)
+	if err != nil {
+		s.mu.Unlock()
+		registrationExpiryFailure(w)
+		return
+	}
+	if changed {
 		result := clonePaymentMethodRegistration(registration, false)
 		s.mu.Unlock()
 		go s.deliverPaymentMethodRegistrationCallback(result.ID, result.Status)
@@ -476,18 +473,18 @@ func (s *Server) completePaymentMethodRegistration(w http.ResponseWriter, r *htt
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Registration not found."})
 		return
 	}
-	if s.expirePaymentMethodRegistrationLocked(registration) {
-		_ = s.persistLocked()
-	}
-	if registration.Status != "pending" {
-		result := clonePaymentMethodRegistration(registration, false)
+	changed, err := s.expirePaymentMethodRegistrationLocked(registration)
+	if err != nil {
 		s.mu.Unlock()
-		writeJSON(w, http.StatusConflict, result)
+		registrationExpiryFailure(w)
 		return
 	}
-	if registration.Awaiting3DS {
+	if registration.Status != "pending" || registration.Awaiting3DS {
 		result := clonePaymentMethodRegistration(registration, false)
 		s.mu.Unlock()
+		if changed {
+			go s.deliverPaymentMethodRegistrationCallback(result.ID, result.Status)
+		}
 		writeJSON(w, http.StatusConflict, result)
 		return
 	}
@@ -508,7 +505,7 @@ func (s *Server) completePaymentMethodRegistration(w http.ResponseWriter, r *htt
 		registration.Status = "pending"
 		registration.ThreeDSExpires = s.now().UTC().Add(paymentAuthorizationTTL).Unix()
 	} else {
-		registration.Status = "completed"
+		registration.completeVerification()
 		registration.ThreeDSExpires = 0
 	}
 	registration.Brand = profile.Brand
@@ -546,12 +543,15 @@ func (s *Server) cancelPaymentMethodRegistration(w http.ResponseWriter, r *http.
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Registration not found."})
 		return
 	}
-	if registration.Status == "pending" {
+	changed := registration.Status == "pending"
+	if changed {
+		previous := *registration
 		registration.Status = "cancelled"
 		registration.URL = ""
 		registration.Awaiting3DS = false
 		registration.ThreeDSExpires = 0
 		if err := s.persistLocked(); err != nil {
+			*registration = previous
 			s.mu.Unlock()
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not cancel registration."})
 			return
@@ -559,36 +559,28 @@ func (s *Server) cancelPaymentMethodRegistration(w http.ResponseWriter, r *http.
 	}
 	result := clonePaymentMethodRegistration(registration, false)
 	s.mu.Unlock()
-	s.deliverPaymentMethodRegistrationCallback(result.ID, result.Status)
+	if changed {
+		s.deliverPaymentMethodRegistrationCallback(result.ID, result.Status)
+	}
 	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) paymentMethodRegistrationAuthorizationPage(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	registration := s.registrations[r.PathValue("registrationID")]
-	valid := registration != nil && constantTimeEqual(r.URL.Query().Get("token"), registration.ControlToken)
-	changed := valid && s.expirePaymentMethodRegistrationLocked(registration)
-	if changed {
-		_ = s.persistLocked()
+	registration, err := s.registrationSnapshot(r, false)
+	if err != nil {
+		registrationExpiryFailure(w)
+		return
 	}
-	var view map[string]any
-	if valid {
-		view = map[string]any{
-			"ID": registration.ID, "Provider": registration.Provider,
-			"ProviderSlug": strings.ToLower(registration.Provider), "Status": registration.Status,
-			"Pending": registration.Status == "pending" && registration.Awaiting3DS,
-			"Last4":   registration.Last4, "Cardholder": registration.CardholderName,
-			"Token": r.URL.Query().Get("token"),
-		}
-	}
-	result := clonePaymentMethodRegistration(registration, false)
-	s.mu.Unlock()
-	if !valid {
+	if registration == nil {
 		http.Error(w, "Card registration confirmation was not found.", http.StatusNotFound)
 		return
 	}
-	if changed {
-		go s.deliverPaymentMethodRegistrationCallback(result.ID, result.Status)
+	view := map[string]any{
+		"ID": registration.ID, "Provider": registration.Provider,
+		"ProviderSlug": strings.ToLower(registration.Provider), "Status": registration.Status,
+		"Pending": registration.Status == "pending" && registration.Awaiting3DS,
+		"Last4":   registration.Last4, "Cardholder": registration.CardholderName,
+		"Token": r.URL.Query().Get("token"),
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := paymentMethodRegistrationAuthorizationTemplate.Execute(w, view); err != nil {
@@ -610,11 +602,16 @@ func (s *Server) applyPaymentMethodRegistrationAuthorization(w http.ResponseWrit
 		http.Error(w, "Card registration confirmation was not found.", http.StatusNotFound)
 		return
 	}
-	changed := s.expirePaymentMethodRegistrationLocked(registration)
+	changed, err := s.expirePaymentMethodRegistrationLocked(registration)
+	if err != nil {
+		s.mu.Unlock()
+		registrationExpiryFailure(w)
+		return
+	}
 	if !changed && registration.Status == "pending" && registration.Awaiting3DS {
 		previous := *registration
 		if outcome == "approve" {
-			registration.Status = "completed"
+			registration.completeVerification()
 		} else {
 			registration.Status = "cancelled"
 		}
@@ -628,12 +625,6 @@ func (s *Server) applyPaymentMethodRegistrationAuthorization(w http.ResponseWrit
 			return
 		}
 		changed = true
-	} else if changed {
-		if err := s.persistLocked(); err != nil {
-			s.mu.Unlock()
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not save card registration timeout."})
-			return
-		}
 	} else if registration.Status == "pending" {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "Card details must be submitted before confirmation."})
@@ -655,23 +646,14 @@ func (s *Server) deliverPaymentMethodRegistrationCallback(registrationID string,
 		callbackURL = registration.CallbackURL
 	}
 	s.mu.RUnlock()
-	if !validAbsoluteHTTPURL(callbackURL) {
-		return
-	}
-	payload, err := json.Marshal(map[string]string{
+	request, _, err := newJSONCallback(callbackURL, map[string]string{
 		"registrationId": registrationID,
 		"status":         status,
 	})
-	if err != nil {
-		return
-	}
-	request, err := http.NewRequest(http.MethodPost, callbackURL, strings.NewReader(string(payload)))
-	if err != nil {
+	if err != nil || !absoluteHTTPURL(request.URL) {
 		return
 	}
 	request.Header.Set("Authorization", "Bearer "+s.config.APIKey)
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("X-App-Session-Kind", "demo")
 	response, err := s.client.Do(request)
 	if err != nil {
 		return
@@ -679,41 +661,49 @@ func (s *Server) deliverPaymentMethodRegistrationCallback(registrationID string,
 	_ = response.Body.Close()
 }
 
-func (s *Server) publicRegistration(r *http.Request) (*PaymentMethodRegistration, bool) {
+func registrationExpiryFailure(w http.ResponseWriter) {
+	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not expire card registration."})
+}
+
+// The private API has already authenticated its caller. Public reads must
+// validate the control token before changing state or emitting a callback.
+func (s *Server) registrationSnapshot(r *http.Request, private bool) (*PaymentMethodRegistration, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	registration := s.registrations[r.PathValue("registrationID")]
-	if registration == nil || !constantTimeEqual(r.URL.Query().Get("token"), registration.ControlToken) {
-		return nil, false
+	if registration == nil || !private && !constantTimeEqual(r.URL.Query().Get("token"), registration.ControlToken) {
+		return nil, nil
 	}
-	changed := s.expirePaymentMethodRegistrationLocked(registration)
+	changed, err := s.expirePaymentMethodRegistrationLocked(registration)
+	if err != nil {
+		return nil, err
+	}
 	if changed {
-		_ = s.persistLocked()
+		go s.deliverPaymentMethodRegistrationCallback(registration.ID, registration.Status)
 	}
-	return clonePaymentMethodRegistration(registration, false), changed
+	return clonePaymentMethodRegistration(registration, private), nil
 }
 
-func (s *Server) expirePaymentMethodRegistrationLocked(registration *PaymentMethodRegistration) bool {
-	if registration == nil || registration.Status != "pending" {
-		return false
+func (s *Server) expirePaymentMethodRegistrationLocked(registration *PaymentMethodRegistration) (bool, error) {
+	if registration.Status != "pending" {
+		return false, nil
 	}
-	if registration.Awaiting3DS && registration.ThreeDSExpires > 0 &&
-		!time.Unix(registration.ThreeDSExpires, 0).After(s.now().UTC()) {
-		registration.Status = "expired"
-		registration.URL = ""
-		registration.Awaiting3DS = false
-		registration.ThreeDSExpires = 0
-		return true
-	}
+	now := s.now().UTC()
 	expiresAt, err := time.Parse(time.RFC3339Nano, registration.ExpiresAt)
-	if err != nil || !expiresAt.After(s.now().UTC()) {
-		registration.Status = "expired"
-		registration.URL = ""
-		registration.Awaiting3DS = false
-		registration.ThreeDSExpires = 0
-		return true
+	challengeExpired := registration.Awaiting3DS && registration.ThreeDSExpires > 0 && !time.Unix(registration.ThreeDSExpires, 0).After(now)
+	if err == nil && expiresAt.After(now) && !challengeExpired {
+		return false, nil
 	}
-	return false
+	previous := *registration
+	registration.Status = "expired"
+	registration.URL = ""
+	registration.Awaiting3DS = false
+	registration.ThreeDSExpires = 0
+	if err := s.persistLocked(); err != nil {
+		*registration = previous
+		return false, err
+	}
+	return true, nil
 }
 
 func clonePaymentMethodRegistration(value *PaymentMethodRegistration, includeProviderToken bool) *PaymentMethodRegistration {
@@ -721,6 +711,10 @@ func clonePaymentMethodRegistration(value *PaymentMethodRegistration, includePro
 		return nil
 	}
 	clone := *value
+	if value.VerificationHold != nil {
+		hold := *value.VerificationHold
+		clone.VerificationHold = &hold
+	}
 	clone.ControlToken = ""
 	clone.UserReference = ""
 	clone.Requires3DS = false
@@ -774,8 +768,8 @@ func decodeStrictJSON(r *http.Request, target any) error {
 	if err := decoder.Decode(target); err != nil {
 		return err
 	}
-	if decoder.Decode(&struct{}{}) == nil {
-		return errors.New("multiple JSON values")
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("unexpected data after JSON object")
 	}
 	return nil
 }
@@ -792,8 +786,12 @@ func digitsOnly(value string) string {
 
 func normalizeCardholderName(value string) string {
 	value = strings.Join(strings.Fields(strings.TrimSpace(value)), " ")
-	if len(value) > 64 {
-		value = value[:64]
+	count := 0
+	for i := range value {
+		if count == 64 {
+			return value[:i]
+		}
+		count++
 	}
 	return value
 }
@@ -805,6 +803,13 @@ func validFutureExpiry(month int, year int, now time.Time) bool {
 	return year > now.Year() || month >= int(now.Month())
 }
 
-func registrationDisplayExpiry(now time.Time) string {
-	return strconv.Itoa(now.UTC().Year() + 3)
+// A successful simulated verification releases the hold in the same update.
+// Copy the value so a failed database write can restore the prior snapshot.
+func (r *PaymentMethodRegistration) completeVerification() {
+	if r.VerificationHold != nil {
+		hold := *r.VerificationHold
+		hold.Released = true
+		r.VerificationHold = &hold
+	}
+	r.Status = "completed"
 }
