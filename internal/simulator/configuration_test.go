@@ -4,17 +4,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func TestFreshDemoSeedsCardsAndPreservesExplicitCashOnly(t *testing.T) {
-	config := testConfig(filepath.Join(t.TempDir(), "simulator.db"))
-	server, err := New(config)
-	if err != nil {
-		t.Fatal(err)
-	}
+	server := newBoundaryServer(t)
 	if server.configuration.Provider != "stripe" || !server.providerConnectedLocked("stripe") {
 		t.Fatal("fresh demo must have a connected simulated card provider")
 	}
@@ -22,21 +17,14 @@ func TestFreshDemoSeedsCardsAndPreservesExplicitCashOnly(t *testing.T) {
 	if err := server.persistLocked(); err != nil {
 		t.Fatal(err)
 	}
-	if err := server.Close(); err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := New(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reopened.Close()
-	if reopened.configuration.Provider != "none" {
-		t.Fatal("explicit cash-only configuration was replaced on restart")
+	server = fromSavedState(t, server)
+	if server.configuration.Provider != "none" {
+		t.Fatal("explicit cash-only configuration was replaced")
 	}
 }
 
 func TestConfigurationUIRequiresPrivateOneTimeAccess(t *testing.T) {
-	server, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	server, err := newMemoryServer(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +96,7 @@ func TestConfigurationUIRequiresPrivateOneTimeAccess(t *testing.T) {
 }
 
 func TestConfigurationAcceptsNoneProviderForCashOnly(t *testing.T) {
-	server, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	server, err := newMemoryServer(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +127,7 @@ func TestConfigurationAcceptsNoneProviderForCashOnly(t *testing.T) {
 }
 
 func TestProviderActivationGeneratesConnectionAndSecretStaysPrivate(t *testing.T) {
-	server, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	server, err := newMemoryServer(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +187,7 @@ func configurationSessionCookie(t *testing.T, server *Server) *http.Cookie {
 }
 
 func TestVerificationHoldIsIndependentOfProviderAndThreeDS(t *testing.T) {
-	server, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	server, err := newMemoryServer(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
 	}

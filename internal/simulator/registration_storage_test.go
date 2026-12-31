@@ -53,17 +53,13 @@ func TestRegistrationExpiryMustBeDurableBeforeCallback(t *testing.T) {
 					t.Fatal("invalid control token changed registration")
 				}
 			}
-			if _, err := s.db.Exec("PRAGMA query_only=ON"); err != nil {
-				t.Fatal(err)
-			}
+			s.store.(*memoryStateStore).setReadOnly(true)
 			target := tc.path + "?token=test"
 			simulatorRequest(t, s, tc.method, target, cardDetails, private, 500)
 			if *r != before {
 				t.Fatal("failed expiry changed in-memory state")
 			}
-			if _, err := s.db.Exec("PRAGMA query_only=OFF"); err != nil {
-				t.Fatal(err)
-			}
+			s.store.(*memoryStateStore).setReadOnly(false)
 			simulatorRequest(t, s, tc.method, target, cardDetails, private, tc.status)
 			if r.Status != "expired" || r.Awaiting3DS || r.URL != "" || r.ThreeDSExpires != 0 {
 				t.Fatal("incomplete expiry", r)

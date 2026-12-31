@@ -4,14 +4,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
 
 func TestSavedCard3DSUsesWaitingSurfaceAndAdminAuthorizationSurface(t *testing.T) {
-	server, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	server, err := newMemoryServer(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +77,7 @@ func TestSavedCard3DSUsesWaitingSurfaceAndAdminAuthorizationSurface(t *testing.T
 }
 
 func TestPaymentAuthorizationCountsDownFromProviderDeadlineAndExpires(t *testing.T) {
-	server, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	server, err := newMemoryServer(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +118,7 @@ func TestPaymentAuthorizationCountsDownFromProviderDeadlineAndExpires(t *testing
 }
 
 func TestAuthorizationSurfaceShowsEmptyStateAccess(t *testing.T) {
-	server, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	server, err := newMemoryServer(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +143,7 @@ func TestAuthorizationSurfaceShowsEmptyStateAccess(t *testing.T) {
 }
 
 func TestAuthorizationReviewPagesAllowTrustedLocalFrames(t *testing.T) {
-	server, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	server, err := newMemoryServer(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +218,7 @@ func authorizationSessionCookie(t *testing.T, server *Server, scopes ...string) 
 }
 
 func TestAuthorizationScopeFiltersServerSideAndCannotChangeConfiguration(t *testing.T) {
-	server, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	server, err := newMemoryServer(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
 	}

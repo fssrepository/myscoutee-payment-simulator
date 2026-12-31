@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -24,10 +23,10 @@ func TestPaymentMethodRegistration3DSWaitsForAdminApproval(t *testing.T) {
 	defer callback.Close()
 
 	now := time.Date(2026, time.September, 5, 12, 0, 0, 0, time.UTC)
-	config := testConfig(filepath.Join(t.TempDir(), "simulator.db"))
+	config := testConfig("")
 	config.Now = func() time.Time { return now }
 	config.HTTPClient = callback.Client()
-	server, err := New(config)
+	server, err := newMemoryServer(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,9 +139,9 @@ func TestPaymentMethodRegistration3DSWaitsForAdminApproval(t *testing.T) {
 
 func TestPaymentMethodRegistration3DSDeclineIsCancelled(t *testing.T) {
 	now := time.Date(2026, time.September, 6, 1, 0, 0, 0, time.UTC)
-	config := testConfig(filepath.Join(t.TempDir(), "simulator.db"))
+	config := testConfig("")
 	config.Now = func() time.Time { return now }
-	server, err := New(config)
+	server, err := newMemoryServer(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,10 +185,10 @@ func TestPaymentMethodRegistration3DSTimesOutAfterThreeMinutes(t *testing.T) {
 	defer callback.Close()
 
 	now := time.Date(2026, time.September, 5, 12, 3, 0, 0, time.UTC)
-	config := testConfig(filepath.Join(t.TempDir(), "simulator.db"))
+	config := testConfig("")
 	config.Now = func() time.Time { return now }
 	config.HTTPClient = callback.Client()
-	server, err := New(config)
+	server, err := newMemoryServer(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,16 +228,9 @@ func TestPaymentMethodRegistration3DSTimesOutAfterThreeMinutes(t *testing.T) {
 	}
 }
 
-func TestGeneratedTestCardsIncrementPerProviderAcrossRegistrationsAndRestart(t *testing.T) {
-	now := time.Date(2026, time.September, 6, 1, 0, 0, 0, time.UTC)
-	databasePath := filepath.Join(t.TempDir(), "simulator.db")
-	config := testConfig(databasePath)
-	config.Now = func() time.Time { return now }
-	server, err := New(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-
+func TestGeneratedTestCardsIncrementPerProvider(t *testing.T) {
+	server := newBoundaryServer(t)
+	now := server.now()
 	server.mu.Lock()
 	for _, registration := range []*PaymentMethodRegistration{
 		{ID: "stripe-first", Provider: "stripe", Status: "pending", ControlToken: "stripe-first-token", ExpiresAt: now.Add(10 * time.Minute).Format(time.RFC3339Nano)},
@@ -271,19 +263,11 @@ func TestGeneratedTestCardsIncrementPerProviderAcrossRegistrationsAndRestart(t *
 	if firstStripe.CardholderName != "Stripe Test User 001" || firstStripe.SecurityCode != "237" {
 		t.Fatalf("first generated Stripe card = %+v", firstStripe)
 	}
-	if err := server.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	server, err = New(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer server.Close()
+	server = fromSavedState(t, server)
 	secondStripe := generate(server, "stripe-second", "stripe-second-token")
 	firstBarion := generate(server, "barion-first", "barion-first-token")
 	if secondStripe.CardholderName != "Stripe Test User 002" || secondStripe.SecurityCode != "374" {
-		t.Fatalf("second generated Stripe card after restart = %+v", secondStripe)
+		t.Fatalf("second generated Stripe card = %+v", secondStripe)
 	}
 	if firstBarion.CardholderName != "Barion Test User 001" || firstBarion.SecurityCode != "237" {
 		t.Fatalf("first generated Barion card = %+v", firstBarion)
@@ -291,7 +275,7 @@ func TestGeneratedTestCardsIncrementPerProviderAcrossRegistrationsAndRestart(t *
 }
 
 func TestPaymentMethodFixturesReplaceEverySeededCardAndRestoreRevokedCards(t *testing.T) {
-	server, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	server, err := newMemoryServer(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
 	}

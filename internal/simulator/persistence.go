@@ -19,9 +19,50 @@ func openSimulatorDatabase(path string) (*sql.DB, error) {
 	return sql.Open("sqlite", path)
 }
 
-func (s *Server) loadState() error {
+type stateStore interface {
+	load() ([]byte, error)
+	save(payload []byte, updatedAt int64) error
+	Close() error
+}
+
+type sqliteStateStore struct{ *sql.DB }
+
+func openStateStore(path string) (stateStore, error) {
+	db, err := openSimulatorDatabase(path)
+	if err != nil {
+		return nil, fmt.Errorf("open simulator database: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`
+		CREATE TABLE IF NOT EXISTS simulator_state (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			payload BLOB NOT NULL,
+			updated_at INTEGER NOT NULL
+		)`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("initialize simulator database: %w", err)
+	}
+
+	return sqliteStateStore{db}, nil
+}
+
+func (store sqliteStateStore) load() ([]byte, error) {
 	var payload []byte
-	err := s.db.QueryRow(`SELECT payload FROM simulator_state WHERE id = 1`).Scan(&payload)
+	err := store.QueryRow(`SELECT payload FROM simulator_state WHERE id = 1`).Scan(&payload)
+	return payload, err
+}
+
+func (store sqliteStateStore) save(payload []byte, updatedAt int64) error {
+	_, err := store.Exec(`
+		INSERT INTO simulator_state (id, payload, updated_at)
+		VALUES (1, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at`,
+		payload, updatedAt)
+	return err
+}
+
+func (s *Server) loadState() error {
+	payload, err := s.store.load()
 	if errors.Is(err, sql.ErrNoRows) {
 		// Fresh demo deployments can exercise card flows immediately. A saved
 		// cash-only selection is restored below and must not be overwritten.
@@ -98,12 +139,7 @@ func (s *Server) persistLocked() error {
 	if err := gob.NewEncoder(&payload).Encode(state); err != nil {
 		return err
 	}
-	_, err := s.db.Exec(`
-		INSERT INTO simulator_state (id, payload, updated_at)
-		VALUES (1, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at`,
-		[]byte(payload.String()), s.now().UTC().Unix())
-	return err
+	return s.store.save([]byte(payload.String()), s.now().UTC().Unix())
 }
 
 func (s *Server) deliverySnapshot(eventID string) DeliveryAudit {

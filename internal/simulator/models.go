@@ -1,7 +1,6 @@
 package simulator
 
 import (
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"sync"
@@ -12,7 +11,7 @@ type Server struct {
 	config                     Config
 	now                        func() time.Time
 	client                     *http.Client
-	db                         *sql.DB
+	store                      stateStore
 	mux                        *http.ServeMux
 	mu                         sync.RWMutex
 	sessions                   map[string]*CheckoutSession

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -14,7 +13,7 @@ import (
 
 func newBoundaryServer(t *testing.T) *Server {
 	t.Helper()
-	s, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	s, err := newMemoryServer(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +165,7 @@ func TestCancellationRollsBackOnWriteFailure(t *testing.T) {
 	row := &PaymentMethodRegistration{ID: "reg", Status: "pending", ControlToken: "test", URL: "http://localhost/register/reg", Awaiting3DS: true, ThreeDSExpires: s.now().Add(time.Minute).Unix(), ExpiresAt: s.now().Add(5 * time.Minute).Format(time.RFC3339)}
 	s.registrations[row.ID] = row
 	before := *row
-	if err := s.db.Close(); err != nil {
+	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
 	w := httptest.NewRecorder()

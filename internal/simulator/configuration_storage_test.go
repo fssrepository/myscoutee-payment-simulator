@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-func TestSimulatorStartupStorageAndOriginConstraints(t *testing.T) {
+func TestComponentSimulatorStartupStorageAndOriginConstraints(t *testing.T) {
 	t.Chdir(t.TempDir())
 	s, err := New(Config{})
 	if err != nil {
@@ -73,8 +73,13 @@ func TestSimulatorStartupStorageAndOriginConstraints(t *testing.T) {
 	}
 }
 
-func TestStateUpgradeAndCorruptStorage(t *testing.T) {
-	s := newBoundaryServer(t)
+func TestComponentStateUpgradeAndCorruptStorage(t *testing.T) {
+	s, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	db := s.store.(sqliteStateStore)
 	for _, provider := range []string{"barion", "none", "unsupported"} {
 		var state persistedState
 		state.Configuration.Provider = provider
@@ -84,7 +89,7 @@ func TestStateUpgradeAndCorruptStorage(t *testing.T) {
 		if err := gob.NewEncoder(&b).Encode(state); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.db.Exec("UPDATE simulator_state SET payload=?", b.Bytes()); err != nil {
+		if _, err := db.Exec("UPDATE simulator_state SET payload=?", b.Bytes()); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.loadState(); err != nil {
@@ -99,7 +104,7 @@ func TestStateUpgradeAndCorruptStorage(t *testing.T) {
 			t.Fatal("cash-only state lost")
 		}
 	}
-	if _, err := s.db.Exec("UPDATE simulator_state SET payload=x'12'"); err != nil {
+	if _, err := db.Exec("UPDATE simulator_state SET payload=x'12'"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {

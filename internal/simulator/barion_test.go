@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -28,7 +27,7 @@ func TestBarionDelayedCaptureLifecycleAndCallbackStateRead(t *testing.T) {
 	}))
 	defer callback.Close()
 
-	server, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	server, err := newMemoryServer(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +94,7 @@ func TestBarionOptionalBankChallengeAndAuthorizationRelease(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer callback.Close()
-	server, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	server, err := newMemoryServer(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +156,7 @@ func TestCapturedBarionPaymentCanBePartiallyRefundedIdempotently(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer callback.Close()
-	server, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	server, err := newMemoryServer(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,32 +211,19 @@ func TestCapturedBarionPaymentCanBePartiallyRefundedIdempotently(t *testing.T) {
 	}
 }
 
-func TestBarionPaymentRequestIdIsIdempotentAndPersists(t *testing.T) {
-	databasePath := filepath.Join(t.TempDir(), "simulator.db")
-	config := testConfig(databasePath)
-	server, err := New(config)
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestBarionPaymentRequestIdIsIdempotent(t *testing.T) {
+	server := newBoundaryServer(t)
 	first := startTestBarionPayment(t, server, "http://localhost/callback", "barion-idempotent-001")
 	second := startTestBarionPayment(t, server, "http://localhost/callback", "barion-idempotent-001")
 	if first.PaymentID != second.PaymentID {
 		t.Fatalf("same PaymentRequestId created two payments: %s != %s", first.PaymentID, second.PaymentID)
 	}
-	if err := server.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	restarted, err := New(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer restarted.Close()
+	server = fromSavedState(t, server)
 	stateRequest := httptest.NewRequest(http.MethodGet,
 		"/v4/payment/"+url.PathEscape(first.PaymentID)+"/paymentstate", nil)
 	stateRequest.Header.Set("x-pos-key", defaultBarionPOSKey)
 	stateResponse := httptest.NewRecorder()
-	restarted.ServeHTTP(stateResponse, stateRequest)
+	server.ServeHTTP(stateResponse, stateRequest)
 	if stateResponse.Code != http.StatusOK {
 		t.Fatalf("persisted Barion payment returned %d: %s", stateResponse.Code, stateResponse.Body.String())
 	}
@@ -330,7 +316,7 @@ func barionRefundRequestForTest(
 }
 
 func TestBarionOneClickRequiresRegisteredRecurrenceID(t *testing.T) {
-	server, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	server, err := newMemoryServer(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
 	}

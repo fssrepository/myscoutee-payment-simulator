@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,14 +13,8 @@ import (
 	"time"
 )
 
-func TestCheckoutSessionIsIdempotentAndPersistsAcrossRestart(t *testing.T) {
-	databasePath := filepath.Join(t.TempDir(), "simulator.db")
-	config := testConfig(databasePath)
-	server, err := New(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-
+func TestCheckoutSessionIsIdempotent(t *testing.T) {
+	server := newBoundaryServer(t)
 	first := createTestSession(t, server, "checkout-001", "2500")
 	second := createTestSession(t, server, "checkout-001", "2500")
 	if first.ID != second.ID {
@@ -38,32 +31,18 @@ func TestCheckoutSessionIsIdempotentAndPersistsAcrossRestart(t *testing.T) {
 	if conflictResponse.Code != http.StatusConflict {
 		t.Fatalf("different payload with same key returned %d", conflictResponse.Code)
 	}
-	if err := server.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	restarted, err := New(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer restarted.Close()
+	server = fromSavedState(t, server)
 	retrieve := httptest.NewRequest(http.MethodGet, "/v1/checkout/sessions/"+first.ID, nil)
 	retrieve.Header.Set("Authorization", "Bearer sk_test_myscoutee")
 	retrieveResponse := httptest.NewRecorder()
-	restarted.ServeHTTP(retrieveResponse, retrieve)
+	server.ServeHTTP(retrieveResponse, retrieve)
 	if retrieveResponse.Code != http.StatusOK {
 		t.Fatalf("persisted session retrieval returned %d: %s", retrieveResponse.Code, retrieveResponse.Body.String())
 	}
 }
 
 func TestRevokedSeedPaymentMethodRemainsAuditableAndCannotBeReused(t *testing.T) {
-	databasePath := filepath.Join(t.TempDir(), "simulator.db")
-	config := testConfig(databasePath)
-	server, err := New(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	server := newBoundaryServer(t)
 	revoke := httptest.NewRequest(
 		http.MethodDelete,
 		"/myscoutee/v1/payment-methods/stripe/pm_sim_seed_alex_4242",
@@ -86,19 +65,12 @@ func TestRevokedSeedPaymentMethodRemainsAuditableAndCannotBeReused(t *testing.T)
 		t.Fatalf("revoked payment method remained reusable: %+v", reusable)
 	}
 
-	if err := server.Close(); err != nil {
-		t.Fatal(err)
-	}
-	restarted, err := New(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer restarted.Close()
-	restarted.mu.RLock()
-	reusable = restarted.reusablePaymentMethodLocked("stripe", "pm_sim_seed_alex_4242")
-	restarted.mu.RUnlock()
+	server = fromSavedState(t, server)
+	server.mu.RLock()
+	reusable = server.reusablePaymentMethodLocked("stripe", "pm_sim_seed_alex_4242")
+	server.mu.RUnlock()
 	if reusable != nil {
-		t.Fatalf("revoked payment method became reusable after restart: %+v", reusable)
+		t.Fatalf("revoked payment method became reusable: %+v", reusable)
 	}
 }
 
@@ -116,9 +88,9 @@ func TestSuccessfulOutcomeSendsSignedWebhookAndReplayIsAudited(t *testing.T) {
 	}))
 	defer webhook.Close()
 
-	config := testConfig(filepath.Join(t.TempDir(), "simulator.db"))
+	config := testConfig("")
 	config.WebhookURL = webhook.URL
-	server, err := New(config)
+	server, err := newMemoryServer(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +151,7 @@ func TestSuccessfulOutcomeSendsSignedWebhookAndReplayIsAudited(t *testing.T) {
 }
 
 func TestManualCaptureAndReleaseAreIdempotent(t *testing.T) {
-	server, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	server, err := newMemoryServer(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +196,7 @@ func TestManualCaptureAndReleaseAreIdempotent(t *testing.T) {
 }
 
 func TestCapturedPaymentIntentCanBePartiallyRefundedIdempotently(t *testing.T) {
-	server, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	server, err := newMemoryServer(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +265,7 @@ func TestCapturedPaymentIntentCanBePartiallyRefundedIdempotently(t *testing.T) {
 }
 
 func TestOptionalBankAuthenticationBranchesBeforeAuthorization(t *testing.T) {
-	server, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	server, err := newMemoryServer(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +334,7 @@ func TestOptionalBankAuthenticationBranchesBeforeAuthorization(t *testing.T) {
 }
 
 func TestMissingIdempotencyAndLiveKeyAreRejected(t *testing.T) {
-	server, err := New(testConfig(filepath.Join(t.TempDir(), "simulator.db")))
+	server, err := newMemoryServer(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -396,8 +368,8 @@ func TestMissingIdempotencyAndLiveKeyAreRejected(t *testing.T) {
 }
 
 func TestAuditRequiresTokenAndDoesNotExposeSecrets(t *testing.T) {
-	config := testConfig(filepath.Join(t.TempDir(), "simulator.db"))
-	server, err := New(config)
+	config := testConfig("")
+	server, err := newMemoryServer(config)
 	if err != nil {
 		t.Fatal(err)
 	}

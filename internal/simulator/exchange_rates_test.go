@@ -4,16 +4,15 @@ import (
 	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 	"time"
 )
 
 func TestExchangeRatesUseUTCWeekdaysAndFixedDemoValues(t *testing.T) {
-	config := testConfig(filepath.Join(t.TempDir(), "simulator.db"))
+	config := testConfig("")
 	// Sunday locally, Monday in UTC.
 	config.Now = func() time.Time { return time.Date(2026, 9, 20, 23, 30, 0, 0, time.FixedZone("west", -7200)) }
-	server, err := New(config)
+	server, err := newMemoryServer(config)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -103,6 +103,10 @@ func validateConfig(config Config) error {
 }
 
 func New(config Config) (*Server, error) {
+	return newServer(config, openStateStore)
+}
+
+func newServer(config Config, open func(string) (stateStore, error)) (*Server, error) {
 	if config.ListenAddress == "" {
 		config.ListenAddress = defaultListenAddress
 	}
@@ -132,25 +136,15 @@ func New(config Config) (*Server, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 5 * time.Second}
 	}
-	db, err := openSimulatorDatabase(config.DatabasePath)
+	store, err := open(config.DatabasePath)
 	if err != nil {
-		return nil, fmt.Errorf("open simulator database: %w", err)
-	}
-	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(`
-		CREATE TABLE IF NOT EXISTS simulator_state (
-			id INTEGER PRIMARY KEY CHECK (id = 1),
-			payload BLOB NOT NULL,
-			updated_at INTEGER NOT NULL
-		)`); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("initialize simulator database: %w", err)
+		return nil, err
 	}
 	server := &Server{
 		config:                     config,
 		now:                        now,
 		client:                     client,
-		db:                         db,
+		store:                      store,
 		mux:                        http.NewServeMux(),
 		sessions:                   make(map[string]*CheckoutSession),
 		intents:                    make(map[string]*PaymentIntent),
@@ -166,7 +160,7 @@ func New(config Config) (*Server, error) {
 		configurationSessions:      make(map[string]adminAccessGrant),
 	}
 	if err := server.loadState(); err != nil {
-		_ = db.Close()
+		_ = store.Close()
 		return nil, err
 	}
 	server.routes()
@@ -174,10 +168,10 @@ func New(config Config) (*Server, error) {
 }
 
 func (s *Server) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil || s.store == nil {
 		return nil
 	}
-	return s.db.Close()
+	return s.store.Close()
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
